@@ -105,22 +105,39 @@ Output:
 Now extract entities from the following clinical text:"""
 
 
+NLP_MODELS = [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+]
+
+
 def _call_groq(client, model, messages, temperature=0.1, max_tokens=8192):
-    """Call Groq with auto-failover to backup key on rate limit."""
-    try:
-        return client.chat.completions.create(
-            model=model, messages=messages,
-            temperature=temperature, max_tokens=max_tokens,
-        )
-    except Exception as e:
-        if "429" in str(e) or "rate" in str(e).lower():
-            logger.warning(f"Primary Groq key rate-limited, switching to backup...")
-            backup_client = _get_groq_client(use_backup=True)
-            return backup_client.chat.completions.create(
-                model=model, messages=messages,
-                temperature=temperature, max_tokens=max_tokens,
-            )
-        raise
+    """Call Groq with auto-failover across models and backup key."""
+    models = [model] + [m for m in NLP_MODELS if m != model]
+    clients = [client]
+    if GROQ_API_KEY_BACKUP:
+        clients.append(_get_groq_client(use_backup=True))
+
+    last_error = None
+    for m in models:
+        for idx, c in enumerate(clients):
+            try:
+                return c.chat.completions.create(
+                    model=m, messages=messages,
+                    temperature=temperature, max_tokens=max_tokens,
+                )
+            except Exception as e:
+                last_error = e
+                err_str = str(e).lower()
+                if "429" in err_str or "rate" in err_str:
+                    logger.warning(f"Groq key #{idx + 1} rate-limited on {m}, trying next...")
+                    continue
+                if "404" in err_str or "model_not_found" in err_str or "not exist" in err_str:
+                    logger.warning(f"Groq model {m} unavailable ({e}), trying fallback model...")
+                    break
+                raise
+    raise last_error
 
 
 def _is_numeric_value(text: str) -> bool:
@@ -201,7 +218,7 @@ def extract_entities(raw_text: str) -> list[dict]:
 
     response = _call_groq(
         client,
-        model="llama-3.3-70b-versatile",
+        model=NLP_MODELS[0],
         messages=[
             {"role": "system", "content": NLP_SYSTEM_PROMPT},
             {"role": "user", "content": raw_text},
@@ -210,7 +227,8 @@ def extract_entities(raw_text: str) -> list[dict]:
         max_tokens=8192,
     )
 
-    text = response.choices[0].message.content.strip()
+    text = (response.choices[0].message.content or "").strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
     # Strip markdown code fences if present
     match = re.search(r'```(?:json)?(.*?)```', text, re.DOTALL)

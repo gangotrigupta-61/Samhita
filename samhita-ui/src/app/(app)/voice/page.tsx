@@ -43,6 +43,72 @@ const LANGUAGES = [
   { code: "pa-IN", label: "ਪੰਜਾਬੀ (Punjabi)" },
 ];
 
+async function speakTextWithFallback(
+  text: string,
+  language: string,
+  setPlaying: (v: boolean) => void
+): Promise<void> {
+  if (!text.trim()) return;
+  try {
+    const ttsResult = await textToSpeech(text, language);
+    if (ttsResult?.audio) {
+      setPlaying(true);
+      const audioBytes = Uint8Array.from(atob(ttsResult.audio), (c) =>
+        c.charCodeAt(0)
+      );
+      const audioBlob = new Blob([audioBytes], { type: "audio/wav" });
+      const url = URL.createObjectURL(audioBlob);
+      const audio = new Audio(url);
+      await new Promise<void>((resolve) => {
+        audio.onended = () => {
+          setPlaying(false);
+          URL.revokeObjectURL(url);
+          resolve();
+        };
+        audio.onerror = () => {
+          setPlaying(false);
+          URL.revokeObjectURL(url);
+          resolve();
+        };
+        audio.play().catch(() => {
+          setPlaying(false);
+          URL.revokeObjectURL(url);
+          resolve();
+        });
+      });
+      return;
+    }
+  } catch {
+    // Fall through to browser SpeechSynthesis
+  }
+
+  if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    await new Promise<void>((resolve) => {
+      try {
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = language || "en-IN";
+        utterance.onstart = () => setPlaying(true);
+        utterance.onend = () => {
+          setPlaying(false);
+          resolve();
+        };
+        utterance.onerror = () => {
+          setPlaying(false);
+          resolve();
+        };
+        setPlaying(true);
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        setPlaying(false);
+        resolve();
+      }
+    });
+  } else {
+    setPlaying(false);
+  }
+}
+
 // ─── Push-to-Talk Voice Chat Tab ─────────────────────────────────────────────
 function VoiceChatTab({
   selectedDocId,
@@ -118,25 +184,7 @@ function VoiceChatTab({
           ]);
 
           setProcessingStep("Speaking response...");
-          try {
-            const ttsResult = await textToSpeech(reply, language);
-            if (ttsResult.audio) {
-              setPlaying(true);
-              const audioBytes = Uint8Array.from(atob(ttsResult.audio), (c) =>
-                c.charCodeAt(0)
-              );
-              const audioBlob = new Blob([audioBytes], { type: "audio/wav" });
-              const url = URL.createObjectURL(audioBlob);
-              const audio = new Audio(url);
-              audio.onended = () => {
-                setPlaying(false);
-                URL.revokeObjectURL(url);
-              };
-              await audio.play();
-            }
-          } catch {
-            // TTS is optional
-          }
+          await speakTextWithFallback(reply, language, setPlaying);
         } catch (err) {
           console.error("Voice pipeline error:", err);
           setMessages((prev) => [
@@ -167,27 +215,7 @@ function VoiceChatTab({
   };
 
   const speakMessage = async (text: string) => {
-    setPlaying(true);
-    try {
-      const ttsResult = await textToSpeech(text, language);
-      if (ttsResult.audio) {
-        const audioBytes = Uint8Array.from(atob(ttsResult.audio), (c) =>
-          c.charCodeAt(0)
-        );
-        const audioBlob = new Blob([audioBytes], { type: "audio/wav" });
-        const url = URL.createObjectURL(audioBlob);
-        const audio = new Audio(url);
-        audio.onended = () => {
-          setPlaying(false);
-          URL.revokeObjectURL(url);
-        };
-        await audio.play();
-      } else {
-        setPlaying(false);
-      }
-    } catch {
-      setPlaying(false);
-    }
+    await speakTextWithFallback(text, language, setPlaying);
   };
 
   return (
@@ -419,35 +447,7 @@ function LiveCallTab({
 
         // Step 3: TTS
         setProcessingStep("Speaking...");
-        try {
-          const ttsResult = await textToSpeech(reply, language);
-          if (ttsResult.audio) {
-            setPlaying(true);
-            const audioBytes = Uint8Array.from(atob(ttsResult.audio), (c) =>
-              c.charCodeAt(0)
-            );
-            const ttsBlob = new Blob([audioBytes], { type: "audio/wav" });
-            const url = URL.createObjectURL(ttsBlob);
-            const audio = new Audio(url);
-            await new Promise<void>((resolve) => {
-              audio.onended = () => {
-                setPlaying(false);
-                URL.revokeObjectURL(url);
-                resolve();
-              };
-              audio.onerror = () => {
-                setPlaying(false);
-                resolve();
-              };
-              audio.play().catch(() => {
-                setPlaying(false);
-                resolve();
-              });
-            });
-          }
-        } catch {
-          // TTS optional
-        }
+        await speakTextWithFallback(reply, language, setPlaying);
       } catch (err) {
         console.error("Live call pipeline error:", err);
         setMessages((prev) => [

@@ -137,14 +137,26 @@ Reply in JSON format:
 
 Reply ONLY with the JSON, no other text."""
 
-        response = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=300,
-        )
+        response = None
+        last_err = None
+        for model_name in ("openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"):
+            try:
+                response = client.chat.completions.create(
+                    model=model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.3,
+                    max_tokens=300,
+                )
+                break
+            except Exception as model_err:
+                last_err = model_err
+                logger.warning(f"Explainer model {model_name} failed: {model_err}")
+        if response is None:
+            raise last_err
 
-        text = response.choices[0].message.content.strip()
+        text = (response.choices[0].message.content or "").strip()
+        import re
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
         # Extract JSON from response
         if text.startswith("```"):
             text = text.split("```")[1]

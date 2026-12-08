@@ -22,11 +22,39 @@ def generate_livekit_token(identity: str, room: str) -> str:
     return token.to_jwt()
 
 
-async def speech_to_text(audio_bytes: bytes, language: str = "hi-IN", filename: str = "recording.wav") -> str:
-    """Convert speech audio to text using Sarvam AI (multipart file upload)."""
-    if not SARVAM_API_KEY:
-        raise ValueError("SARVAM_API_KEY not set — add SARVAM_API_KEY to your .env file")
+def _groq_whisper_stt(audio_bytes: bytes, language: str, filename: str) -> str:
+    """Fallback STT using Groq Whisper models when Sarvam is unavailable."""
+    from groq import Groq
 
+    groq_key = os.getenv("GROQ_API_KEY", "") or os.getenv("GROQ_API_KEY_BACKUP", "")
+    if not groq_key:
+        raise RuntimeError("No GROQ_API_KEY set for Whisper STT fallback")
+
+    lang_code = (language or "hi-IN").split("-")[0].lower()
+    # Map Indian regional dialects not explicitly listed in ISO-639-1 to Hindi
+    if lang_code not in {"hi", "en", "bn", "ta", "te", "mr", "gu", "kn", "ml", "pa", "ur", "or"}:
+        lang_code = "hi"
+
+    client = Groq(api_key=groq_key)
+    last_err = None
+    for model in ("whisper-large-v3-turbo", "whisper-large-v3"):
+        try:
+            transcript = client.audio.transcriptions.create(
+                file=(filename or "recording.webm", audio_bytes),
+                model=model,
+                language=lang_code,
+            )
+            text = (getattr(transcript, "text", "") or "").strip()
+            logger.info(f"Groq Whisper STT success (model={model}): {text[:80]}")
+            return text
+        except Exception as e:
+            last_err = e
+            logger.warning(f"Groq Whisper STT {model} failed: {e}")
+    raise RuntimeError(f"Groq Whisper STT failed: {last_err}")
+
+
+async def speech_to_text(audio_bytes: bytes, language: str = "hi-IN", filename: str = "recording.wav") -> str:
+    """Convert speech audio to text using Sarvam AI with Groq Whisper fallback."""
     # Detect content type from filename
     if filename.endswith(".wav"):
         content_type = "audio/wav"
@@ -46,38 +74,41 @@ async def speech_to_text(audio_bytes: bytes, language: str = "hi-IN", filename: 
     # Sarvam natively supports 10 major languages; fallback regional dialects like Bhojpuri to Hindi for STT
     sarvam_lang = language if language in ["hi-IN", "bn-IN", "gu-IN", "kn-IN", "ml-IN", "mr-IN", "or-IN", "pa-IN", "ta-IN", "te-IN", "en-IN"] else "hi-IN"
 
-    async with httpx.AsyncClient(timeout=30) as client:
-        last_error = None
-        for model in models_to_try:
-            try:
-                resp = await client.post(
-                    f"{SARVAM_BASE}/speech-to-text",
-                    headers={"api-subscription-key": SARVAM_API_KEY},
-                    files={"file": (filename, audio_bytes, content_type)},
-                    data={
-                        "language_code": sarvam_lang,
-                        "model": model,
-                    },
-                )
+    last_error = None
+    if SARVAM_API_KEY:
+        async with httpx.AsyncClient(timeout=30) as client:
+            for model in models_to_try:
+                try:
+                    resp = await client.post(
+                        f"{SARVAM_BASE}/speech-to-text",
+                        headers={"api-subscription-key": SARVAM_API_KEY},
+                        files={"file": (filename, audio_bytes, content_type)},
+                        data={
+                            "language_code": sarvam_lang,
+                            "model": model,
+                        },
+                    )
 
-                if resp.status_code == 200:
-                    data = resp.json()
-                    logger.info(f"Sarvam STT success (model={model}): {data}")
-                    return data.get("transcript", "")
-                else:
-                    last_error = f"Model {model} returned {resp.status_code}: {resp.text}"
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        logger.info(f"Sarvam STT success (model={model}): {data}")
+                        return data.get("transcript", "")
+                    else:
+                        last_error = f"Model {model} returned {resp.status_code}: {resp.text}"
+                        logger.warning(f"Sarvam STT {last_error}")
+                except Exception as e:
+                    last_error = f"Model {model} exception: {e}"
                     logger.warning(f"Sarvam STT {last_error}")
-            except Exception as e:
-                last_error = f"Model {model} exception: {e}"
-                logger.warning(f"Sarvam STT {last_error}")
 
-        raise RuntimeError(f"All Sarvam STT models failed. Last error: {last_error}")
+    logger.info("Falling back to Groq Whisper STT...")
+    return _groq_whisper_stt(audio_bytes, language, filename)
 
 
 async def text_to_speech(text: str, language: str = "hi-IN", gender: str = "female") -> bytes:
-    """Convert text to speech audio using Sarvam AI."""
+    """Convert text to speech audio using Sarvam AI (returns empty bytes on auth/service failure so browser TTS fallback runs)."""
     if not SARVAM_API_KEY:
-        raise ValueError("SARVAM_API_KEY not set")
+        logger.warning("SARVAM_API_KEY not set — skipping server TTS (browser fallback will be used)")
+        return b""
 
     # Map language to Sarvam speaker
     default_f = "anushka"
@@ -99,31 +130,35 @@ async def text_to_speech(text: str, language: str = "hi-IN", gender: str = "fema
     # Sarvam natively supports 10 major languages; fallback regional dialects to Hindi for TTS
     sarvam_lang = language if language in ["hi-IN", "bn-IN", "gu-IN", "kn-IN", "ml-IN", "mr-IN", "or-IN", "pa-IN", "ta-IN", "te-IN", "en-IN"] else "hi-IN"
 
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(
-            f"{SARVAM_BASE}/text-to-speech",
-            headers={
-                "api-subscription-key": SARVAM_API_KEY,
-                "Content-Type": "application/json",
-            },
-            json={
-                "inputs": [text[:500]],  # Sarvam limits text length
-                "target_language_code": sarvam_lang,
-                "speaker": speaker,
-                "model": "bulbul:v1",
-            },
-        )
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                f"{SARVAM_BASE}/text-to-speech",
+                headers={
+                    "api-subscription-key": SARVAM_API_KEY,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "inputs": [text[:500]],  # Sarvam limits text length
+                    "target_language_code": sarvam_lang,
+                    "speaker": speaker,
+                    "model": "bulbul:v1",
+                },
+            )
 
-        if resp.status_code != 200:
-            logger.error(f"Sarvam TTS error {resp.status_code}: {resp.text}")
-            resp.raise_for_status()
+            if resp.status_code != 200:
+                logger.warning(f"Sarvam TTS returned {resp.status_code}: {resp.text} — falling back to browser TTS")
+                return b""
 
-        data = resp.json()
-        logger.info(f"Sarvam TTS response keys: {data.keys()}")
-        
-        # Response format: {"audios": ["base64_encoded_audio"]}
-        audios = data.get("audios", [])
-        if audios:
-            return base64.b64decode(audios[0])
+            data = resp.json()
+            logger.info(f"Sarvam TTS response keys: {data.keys()}")
+            
+            # Response format: {"audios": ["base64_encoded_audio"]}
+            audios = data.get("audios", [])
+            if audios:
+                return base64.b64decode(audios[0])
+            return b""
+    except Exception as e:
+        logger.warning(f"Sarvam TTS failed ({e}) — falling back to browser TTS")
         return b""
 

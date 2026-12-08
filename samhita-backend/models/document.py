@@ -1,55 +1,84 @@
 from sqlalchemy import create_engine, Column, Integer, String, Float, Boolean, Text, DateTime, ForeignKey, Numeric, Index
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship
 from datetime import datetime
+import logging
 import os
 import socket
 from urllib.parse import urlparse
 
+logger = logging.getLogger(__name__)
+
+_BASE_DIR = os.path.dirname(os.path.dirname(__file__))
+_DATA_DIR = os.path.join(_BASE_DIR, "data")
+os.makedirs(_DATA_DIR, exist_ok=True)
+LOCAL_SQLITE_URL = f"sqlite:///{os.path.join(_DATA_DIR, 'samhita_local.db').replace(os.sep, '/')}"
+
+
+def _build_postgres_engine(db_url: str):
+    """Create a PostgreSQL SQLAlchemy engine with IPv4/IPv6/DoH resolution."""
+    connect_args = {"connect_timeout": 5}
+    try:
+        parsed = urlparse(db_url)
+        if parsed.hostname:
+            resolved = None
+            for family in (socket.AF_INET, socket.AF_INET6):
+                try:
+                    resolved = socket.getaddrinfo(parsed.hostname, parsed.port or 5432, family)[0][4][0]
+                    break
+                except socket.gaierror:
+                    continue
+            if not resolved:
+                try:
+                    import requests
+                    for qtype in ("A", "AAAA"):
+                        resp = requests.get(
+                            f"https://dns.google/resolve?name={parsed.hostname}&type={qtype}",
+                            timeout=5,
+                        )
+                        answers = resp.json().get("Answer", [])
+                        if answers:
+                            resolved = answers[0]["data"]
+                            break
+                except Exception:
+                    pass
+            if resolved:
+                connect_args["hostaddr"] = resolved
+    except Exception:
+        pass
+
+    return create_engine(
+        db_url,
+        pool_size=5,
+        max_overflow=10,
+        pool_pre_ping=True,
+        echo=False,
+        connect_args=connect_args,
+    )
+
+
+def _create_db_engine():
+    """Create SQLAlchemy engine from DATABASE_URL, falling back to local SQLite if unreachable."""
+    db_url = os.getenv("DATABASE_URL", "").strip()
+    if not db_url:
+        logger.warning("DATABASE_URL is not set — using local SQLite at %s", LOCAL_SQLITE_URL)
+        return create_engine(LOCAL_SQLITE_URL, connect_args={"check_same_thread": False}, echo=False)
+
+    if db_url.startswith("sqlite"):
+        return create_engine(db_url, connect_args={"check_same_thread": False}, echo=False)
+
+    pg_engine = _build_postgres_engine(db_url)
+    try:
+        with pg_engine.connect():
+            pass
+        return pg_engine
+    except Exception as exc:
+        logger.warning("PostgreSQL unreachable (%s) — falling back to local SQLite at %s", exc, LOCAL_SQLITE_URL)
+        pg_engine.dispose()
+        return create_engine(LOCAL_SQLITE_URL, connect_args={"check_same_thread": False}, echo=False)
+
+
 DATABASE_URL = os.getenv("DATABASE_URL", "")
-if not DATABASE_URL:
-    raise RuntimeError("DATABASE_URL is not set. Point it to your Supabase PostgreSQL connection string.")
-
-# Resolve hostname — try IPv4, then IPv6, then DNS-over-HTTPS fallback
-_connect_args = {}
-try:
-    parsed = urlparse(DATABASE_URL)
-    if parsed.hostname:
-        resolved = None
-        # Try local DNS (IPv4 then IPv6)
-        for family in (socket.AF_INET, socket.AF_INET6):
-            try:
-                resolved = socket.getaddrinfo(parsed.hostname, parsed.port or 5432, family)[0][4][0]
-                break
-            except socket.gaierror:
-                continue
-        # Fallback: DNS-over-HTTPS via Google
-        if not resolved:
-            try:
-                import requests
-                for qtype in ("A", "AAAA"):
-                    resp = requests.get(
-                        f"https://dns.google/resolve?name={parsed.hostname}&type={qtype}",
-                        timeout=5,
-                    )
-                    answers = resp.json().get("Answer", [])
-                    if answers:
-                        resolved = answers[0]["data"]
-                        break
-            except Exception:
-                pass
-        if resolved:
-            _connect_args["hostaddr"] = resolved
-except Exception:
-    pass
-
-engine = create_engine(
-    DATABASE_URL,
-    pool_size=5,
-    max_overflow=10,
-    pool_pre_ping=True,
-    echo=False,
-    connect_args=_connect_args,
-)
+engine = _create_db_engine()
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 

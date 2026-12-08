@@ -9,8 +9,15 @@ logger = logging.getLogger(__name__)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_API_KEY_BACKUP = os.getenv("GROQ_API_KEY_BACKUP", "")
 
-# Use the smaller, faster model for chat to save quota (NLP pipeline keeps the 70B)
-CHAT_MODEL = "llama-3.1-8b-instant"
+import re
+
+# Use a fast, currently supported Groq model for chat with fallbacks
+CHAT_MODEL = "openai/gpt-oss-20b"
+CHAT_MODELS = [
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+]
 
 CHAT_SYSTEM_PROMPT = """You are Samhita AI, a clinical intelligence assistant embedded in a hospital management system. You help doctors, nurses, and billing staff understand patient records.
 
@@ -105,26 +112,34 @@ def build_patient_context(doc_data: dict) -> str:
 
 
 def _groq_call_with_failover(messages, model=None, temperature=0.3, max_tokens=1024, stream=False):
-    """Call Groq with automatic failover to backup key on rate limit."""
-    model = model or CHAT_MODEL
-    keys = [GROQ_API_KEY, GROQ_API_KEY_BACKUP]
-    
-    for i, key in enumerate(keys):
-        if not key:
-            continue
-        try:
-            client = Groq(api_key=key)
-            return client.chat.completions.create(
-                model=model, messages=messages,
-                temperature=temperature, max_tokens=max_tokens,
-                stream=stream,
-            )
-        except Exception as e:
-            if i == 0 and ("429" in str(e) or "rate" in str(e).lower()):
-                logger.warning("Primary Groq key rate-limited for chat, switching to backup...")
-                continue
-            raise
-    raise ValueError("All Groq API keys exhausted or not set")
+    """Call Groq with automatic failover across backup key and supported models."""
+    primary = model or CHAT_MODEL
+    models = [primary] + [m for m in CHAT_MODELS if m != primary]
+    keys = [k for k in (GROQ_API_KEY, GROQ_API_KEY_BACKUP) if k]
+    if not keys:
+        raise ValueError("All Groq API keys exhausted or not set")
+
+    last_error = None
+    for m in models:
+        for i, key in enumerate(keys):
+            try:
+                client = Groq(api_key=key)
+                return client.chat.completions.create(
+                    model=m, messages=messages,
+                    temperature=temperature, max_tokens=max_tokens,
+                    stream=stream,
+                )
+            except Exception as e:
+                last_error = e
+                err_str = str(e).lower()
+                if "429" in err_str or "rate" in err_str:
+                    logger.warning(f"Groq key #{i + 1} rate-limited for chat on {m}, trying next...")
+                    continue
+                if "404" in err_str or "model_not_found" in err_str or "not exist" in err_str:
+                    logger.warning(f"Groq chat model {m} unavailable, trying fallback...")
+                    break
+                raise
+    raise last_error or ValueError("All Groq API keys exhausted or not set")
 
 
 def chat(patient_context: str, messages: list[dict]) -> str:
@@ -135,6 +150,6 @@ def chat(patient_context: str, messages: list[dict]) -> str:
     all_messages.extend(messages)
 
     response = _groq_call_with_failover(all_messages)
-
-    return response.choices[0].message.content.strip()
+    reply = (response.choices[0].message.content or "").strip()
+    return re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL).strip()
 
